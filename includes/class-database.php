@@ -13,91 +13,166 @@ class DPV_Database {
         return $result === $table_name;
     }
     
-    // 保存验证码
-    public static function save_verification_code($phone, $code) {
+    // 保存验证码。插件生成模式只保存使用 WordPress auth salt 计算的 HMAC。
+    public static function save_verification_code($phone, $code, $mode = 'plugin', $valid_seconds = 300) {
         global $wpdb;
-        
+
         $table_name = $wpdb->prefix . 'dpv_phone_verifications';
-        
-        // 检查表是否存在
         if (!self::table_exists($table_name)) {
             error_log('DPV Plugin: Table ' . $table_name . ' does not exist');
             return false;
         }
-        
+
+        $mode = $mode === 'aliyun' ? 'aliyun' : 'plugin';
+        $valid_seconds = max(60, min(1800, (int) $valid_seconds));
+        $stored_code = $mode === 'plugin'
+            ? hash_hmac('sha256', (string) $code, wp_salt('auth'))
+            : '';
         $ip_address = self::get_client_ip();
         $user_id = is_user_logged_in() ? get_current_user_id() : null;
-        
-        // 先删除该手机号的旧验证码
-        $wpdb->delete(
-            $table_name,
-            array('phone' => $phone),
-            array('%s')
-        );
-        
-        // 插入新验证码，使用当前时间+5分钟作为过期时间
-        $current_time = current_time('mysql', true); // 使用UTC时间
-        $expires_at = date('Y-m-d H:i:s', strtotime($current_time) + 300); // 5分钟后过期
-        
+
+        // 一个手机号只保留最近一次未完成的验证码请求。
+        $wpdb->delete($table_name, array('phone' => $phone, 'verified' => 0), array('%s', '%d'));
+
+        $current_time = current_time('mysql', true);
+        $expires_at = date('Y-m-d H:i:s', strtotime($current_time) + $valid_seconds);
         $result = $wpdb->insert(
             $table_name,
             array(
                 'phone' => $phone,
-                'code' => $code,
+                'code' => $stored_code,
+                'code_mode' => $mode,
+                'attempts' => 0,
                 'user_id' => $user_id,
                 'ip_address' => $ip_address,
                 'created_at' => $current_time,
                 'expires_at' => $expires_at,
                 'verified' => 0
             ),
-            array('%s', '%s', '%d', '%s', '%s', '%s', '%d')
+            array('%s', '%s', '%s', '%d', '%d', '%s', '%s', '%s', '%d')
         );
-        
-        return $result !== false;
+
+        if ($result === false) {
+            return false;
+        }
+        return (int) $wpdb->insert_id;
     }
-    
-    // 验证验证码
+
+    // 核验本站生成的验证码，错误尝试最多五次。
     public static function verify_code($phone, $code) {
         global $wpdb;
-        
+
         $table_name = $wpdb->prefix . 'dpv_phone_verifications';
-        
-        // 检查表是否存在
         if (!self::table_exists($table_name)) {
             error_log('DPV Plugin: Table ' . $table_name . ' does not exist');
             return false;
         }
-        
-        $current_time = current_time('mysql', true); // 使用UTC时间
-        
-        // 查找有效的验证码
+
         $record = $wpdb->get_row($wpdb->prepare(
-            "SELECT * FROM $table_name 
-             WHERE phone = %s 
-             AND code = %s 
-             AND verified = 0 
-             AND expires_at > %s 
-             ORDER BY created_at DESC 
-             LIMIT 1",
+            "SELECT * FROM $table_name
+             WHERE phone = %s AND code_mode = %s AND verified = 0
+               AND attempts < 5 AND expires_at > %s
+             ORDER BY created_at DESC LIMIT 1",
             $phone,
-            $code,
-            $current_time
+            'plugin',
+            current_time('mysql', true)
         ));
-        
-        if ($record) {
-            // 标记为已验证
-            $wpdb->update(
+        if (!$record) {
+            return false;
+        }
+
+        $submitted_hash = hash_hmac('sha256', (string) $code, wp_salt('auth'));
+        // 兼容 1.6.0 之前创建的明文验证码记录，仅可在有效期内使用一次。
+        $matches = hash_equals((string) $record->code, $submitted_hash)
+            || (preg_match('/^\d{6}$/', (string) $record->code) && hash_equals((string) $record->code, (string) $code));
+
+        if ($matches) {
+            $updated = $wpdb->update(
                 $table_name,
                 array('verified' => 1),
-                array('id' => $record->id),
+                array('id' => (int) $record->id, 'verified' => 0),
                 array('%d'),
-                array('%d')
+                array('%d', '%d')
             );
-            
-            return true;
+            return $updated === 1;
         }
-        
+
+        $wpdb->query($wpdb->prepare(
+            "UPDATE $table_name
+             SET attempts = attempts + 1
+             WHERE id = %d AND verified = 0 AND attempts < 5",
+            (int) $record->id
+        ));
         return false;
+    }
+
+    // 获取仍有效的最近一次验证码请求。
+    public static function get_pending_verification($phone) {
+        global $wpdb;
+        $table_name = $wpdb->prefix . 'dpv_phone_verifications';
+        if (!self::table_exists($table_name)) {
+            return null;
+        }
+
+        return $wpdb->get_row($wpdb->prepare(
+            "SELECT * FROM $table_name
+             WHERE phone = %s AND verified = 0 AND expires_at > %s
+             ORDER BY created_at DESC LIMIT 1",
+            $phone,
+            current_time('mysql', true)
+        ));
+    }
+
+    // 每次阿里云托管验证码核验仅可保留一次服务端调用额度。
+    public static function reserve_aliyun_verification_attempt($record_id) {
+        global $wpdb;
+        $table_name = $wpdb->prefix . 'dpv_phone_verifications';
+        if (!self::table_exists($table_name)) {
+            return false;
+        }
+
+        $updated = $wpdb->query($wpdb->prepare(
+            "UPDATE $table_name SET attempts = attempts + 1
+             WHERE id = %d AND code_mode = %s AND verified = 0
+               AND attempts < 5 AND expires_at > %s",
+            (int) $record_id,
+            'aliyun',
+            current_time('mysql', true)
+        ));
+        return $updated === 1;
+    }
+
+    // 标记已完成的阿里云托管验证码请求。
+    public static function mark_verification_completed($record_id) {
+        global $wpdb;
+        $table_name = $wpdb->prefix . 'dpv_phone_verifications';
+        if (!self::table_exists($table_name)) {
+            return false;
+        }
+
+        return $wpdb->update(
+            $table_name,
+            array('verified' => 1),
+            array('id' => (int) $record_id, 'verified' => 0),
+            array('%d'),
+            array('%d', '%d')
+        ) === 1;
+    }
+
+    // 删除发送失败时创建的待验证记录。
+    public static function delete_pending_verification($phone, $record_id = 0) {
+        global $wpdb;
+        $table_name = $wpdb->prefix . 'dpv_phone_verifications';
+        if (!self::table_exists($table_name)) {
+            return false;
+        }
+        $where = array('phone' => $phone, 'verified' => 0);
+        $formats = array('%s', '%d');
+        if ((int) $record_id > 0) {
+            $where['id'] = (int) $record_id;
+            $formats[] = '%d';
+        }
+        return $wpdb->delete($table_name, $where, $formats) !== false;
     }
     
     // 检查IP发送限制
@@ -347,24 +422,43 @@ class DPV_Database {
         }
     }
     
-    // 获取客户端IP地址
+    // 仅在 REMOTE_ADDR 属于明确可信的代理时，读取代理转发的客户端 IP。
     private static function get_client_ip() {
-        $ip_keys = array('HTTP_X_FORWARDED_FOR', 'HTTP_X_REAL_IP', 'HTTP_CLIENT_IP', 'REMOTE_ADDR');
-        
-        foreach ($ip_keys as $key) {
-            if (array_key_exists($key, $_SERVER) === true) {
-                $ip = $_SERVER[$key];
-                if (strpos($ip, ',') !== false) {
-                    $ip = explode(',', $ip)[0];
-                }
-                $ip = trim($ip);
-                if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
-                    return $ip;
+        $remote_addr = isset($_SERVER['REMOTE_ADDR']) ? trim((string) $_SERVER['REMOTE_ADDR']) : '';
+        if (!filter_var($remote_addr, FILTER_VALIDATE_IP)) {
+            return '127.0.0.1';
+        }
+
+        $trusted_proxies = defined('DPV_TRUSTED_PROXY_IPS') && is_array(DPV_TRUSTED_PROXY_IPS)
+            ? DPV_TRUSTED_PROXY_IPS
+            : array();
+        $trusted_proxies = array_values(array_filter(array_map('trim', $trusted_proxies)));
+        if (!in_array($remote_addr, $trusted_proxies, true)) {
+            return $remote_addr;
+        }
+
+        foreach (array('HTTP_CF_CONNECTING_IP', 'HTTP_X_REAL_IP') as $header) {
+            if (!empty($_SERVER[$header])) {
+                $candidate = trim((string) $_SERVER[$header]);
+                if (filter_var($candidate, FILTER_VALIDATE_IP)) {
+                    return $candidate;
                 }
             }
         }
-        
-        return $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1';
+
+        if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
+            $chain = array_map('trim', explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR']));
+            foreach (array_reverse($chain) as $candidate) {
+                if (!filter_var($candidate, FILTER_VALIDATE_IP)) {
+                    continue;
+                }
+                if (!in_array($candidate, $trusted_proxies, true)) {
+                    return $candidate;
+                }
+            }
+        }
+
+        return $remote_addr;
     }
     
     // 清理过期数据
@@ -392,4 +486,3 @@ class DPV_Database {
         }
     }
 }
-

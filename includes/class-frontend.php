@@ -51,36 +51,63 @@ class DPV_Frontend {
         return !empty($phone);
     }
     
-    // 检查是否已验证手机号（session/cookie）
+    // 检查是否已验证手机号（session/签名 Cookie）。
     private function is_phone_verified() {
-        // 检查session
-        if (session_status() == PHP_SESSION_NONE) {
-            session_start();
-        }
-        
-        if (isset($_SESSION['dpv_phone_verified']) && $_SESSION['dpv_phone_verified'] === true) {
+        self::start_session();
+        $current_user_id = is_user_logged_in() ? get_current_user_id() : 0;
+        if (isset($_SESSION['dpv_phone_verified'])
+            && $_SESSION['dpv_phone_verified'] === true
+            && !empty($_SESSION['dpv_verified_phone'])
+            && isset($_SESSION['dpv_verified_user_id'])
+            && (int) $_SESSION['dpv_verified_user_id'] === $current_user_id) {
             return true;
         }
-        
-        // 检查cookie（作为备用）
-        if (isset($_COOKIE['dpv_phone_verified']) && $_COOKIE['dpv_phone_verified'] === '1') {
-            return true;
+
+        if (!empty($_COOKIE['dpv_phone_verified'])) {
+            $parts = explode(':', sanitize_text_field(wp_unslash($_COOKIE['dpv_phone_verified'])));
+            if (count($parts) === 4
+                && ctype_digit($parts[0])
+                && ctype_digit($parts[1])
+                && preg_match('/^1[3-9]\d{9}$/', $parts[2])) {
+                $expires = (int) $parts[0];
+                $cookie_user_id = (int) $parts[1];
+                $payload = $parts[0] . ':' . $parts[1] . ':' . $parts[2];
+                $expected = hash_hmac('sha256', $payload, wp_salt('auth'));
+                if ($cookie_user_id === $current_user_id
+                    && $expires >= time()
+                    && $expires <= time() + 86400
+                    && hash_equals($expected, $parts[3])) {
+                    $_SESSION['dpv_phone_verified'] = true;
+                    $_SESSION['dpv_verified_phone'] = $parts[2];
+                    $_SESSION['dpv_verified_user_id'] = $cookie_user_id;
+                    return true;
+                }
+            } elseif (count($parts) === 3
+                && $current_user_id === 0
+                && ctype_digit($parts[0])
+                && preg_match('/^1[3-9]\d{9}$/', $parts[1])) {
+                // 仅兼容升级前的匿名访客 Cookie，不允许继承到登录账户。
+                $expires = (int) $parts[0];
+                $payload = $parts[0] . ':' . $parts[1];
+                $expected = hash_hmac('sha256', $payload, wp_salt('auth'));
+                if ($expires >= time() && $expires <= time() + 86400 && hash_equals($expected, $parts[2])) {
+                    $_SESSION['dpv_phone_verified'] = true;
+                    $_SESSION['dpv_verified_phone'] = $parts[1];
+                    $_SESSION['dpv_verified_user_id'] = 0;
+                    return true;
+                }
+            }
         }
-        
         return false;
     }
     
     // 验证评论提交时的手机号
     public function validate_comment_phone($comment_post_ID) {
-        // 如果已登录且已绑定手机号，或者已登录但未绑定手机号，则跳过验证
+        // 已登录且绑定手机号的用户可直接评论；未绑定用户仍需完成验证。
         if (is_user_logged_in()) {
             $user_id = get_current_user_id();
             $phone = DPV_Database::get_user_phone($user_id);
             if ($phone) {
-                // 已登录且已绑定手机号，直接跳过验证
-                return;
-            } else {
-                // 已登录但未绑定手机号，也跳过验证，允许其评论
                 return;
             }
         }
@@ -96,13 +123,23 @@ class DPV_Frontend {
     
     // 保存评论的手机号
     public function save_comment_phone($comment_id) {
-        if (session_status() == PHP_SESSION_NONE) {
-            session_start();
+        self::start_session();
+
+        if (is_user_logged_in()) {
+            $user_id = get_current_user_id();
+            $bound_phone = DPV_Database::get_user_phone($user_id);
+            if ($bound_phone) {
+                DPV_Database::save_comment_phone($comment_id, $bound_phone);
+                return;
+            }
         }
         
         // 获取已验证的手机号
         $phone = '';
-        if (isset($_SESSION['dpv_verified_phone'])) {
+        $current_user_id = is_user_logged_in() ? get_current_user_id() : 0;
+        if (isset($_SESSION['dpv_verified_phone'])
+            && isset($_SESSION['dpv_verified_user_id'])
+            && (int) $_SESSION['dpv_verified_user_id'] === $current_user_id) {
             $phone = $_SESSION['dpv_verified_phone'];
         }
         
@@ -119,28 +156,58 @@ class DPV_Frontend {
     
     // 设置手机验证状态（静态方法，供外部调用）
     public static function set_phone_verified($phone) {
-        if (session_status() == PHP_SESSION_NONE) {
-            session_start();
+        self::start_session();
+
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_regenerate_id(true);
         }
         
+        $user_id = is_user_logged_in() ? get_current_user_id() : 0;
         $_SESSION['dpv_phone_verified'] = true;
         $_SESSION['dpv_verified_phone'] = $phone;
+        $_SESSION['dpv_verified_user_id'] = $user_id;
         
-        // 设置cookie作为备用（24小时有效）
-        setcookie('dpv_phone_verified', '1', 0, '/');
+        // 以 HMAC 签名 Cookie 作为 session 丢失时的 24 小时回退凭据。
+        $expires = time() + 86400;
+        $payload = $expires . ':' . $user_id . ':' . $phone;
+        $cookie_value = $payload . ':' . hash_hmac('sha256', $payload, wp_salt('auth'));
+        setcookie('dpv_phone_verified', $cookie_value, array(
+            'expires' => $expires,
+            'path' => '/',
+            'secure' => is_ssl(),
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ));
     }
     
     // 清除手机验证状态
     public static function clear_phone_verified() {
-        if (session_status() == PHP_SESSION_NONE) {
-            session_start();
-        }
+        self::start_session();
         
         unset($_SESSION['dpv_phone_verified']);
         unset($_SESSION['dpv_verified_phone']);
+        unset($_SESSION['dpv_verified_user_id']);
         
-        // 清除cookie
-        setcookie('dpv_phone_verified', '', time() - 3600, '/');
+        setcookie('dpv_phone_verified', '', array(
+            'expires' => time() - 3600,
+            'path' => '/',
+            'secure' => is_ssl(),
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ));
+    }
+
+    private static function start_session() {
+        if (session_status() !== PHP_SESSION_NONE || headers_sent()) {
+            return;
+        }
+        session_set_cookie_params(array(
+            'lifetime' => 0,
+            'path' => '/',
+            'secure' => is_ssl(),
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ));
+        session_start();
     }
 }
-

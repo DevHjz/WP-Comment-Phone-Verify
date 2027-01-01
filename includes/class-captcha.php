@@ -13,7 +13,14 @@ class DPV_Captcha {
     
     public function __construct() {
         // 确保session已启动
-        if (session_status() == PHP_SESSION_NONE) {
+        if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
+            session_set_cookie_params(array(
+                'lifetime' => 0,
+                'path' => '/',
+                'secure' => is_ssl(),
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ));
             session_start();
         }
     }

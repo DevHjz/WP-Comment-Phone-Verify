@@ -80,9 +80,16 @@ jQuery(document).ready(function($) {
     // 表单验证
     $('form').on('submit', function() {
         var templateId = $('#dpv_template_id').val().trim();
+        var provider = $('#dpv_sms_provider').val();
         
-        if (!templateId) {
+        if (provider === 'spug' && !templateId) {
             alert('请输入短信模板ID');
+            $('#dpv_template_id').focus();
+            return false;
+        }
+
+        if (provider === 'spug' && !/^[A-Za-z0-9_-]{1,128}$/.test(templateId)) {
+            alert('Spug 模板ID格式不正确');
             $('#dpv_template_id').focus();
             return false;
         }
@@ -102,8 +109,8 @@ jQuery(document).ready(function($) {
         
         if (value.length === 0) {
             feedback.text('').removeClass('error success');
-        } else if (value.length < 10) {
-            feedback.text('模板ID长度不足！').addClass('error').removeClass('success');
+        } else if (!/^[A-Za-z0-9_-]{1,128}$/.test(value)) {
+            feedback.text('模板ID只能包含字母、数字、下划线和连字符。').addClass('error').removeClass('success');
         } else {
             feedback.text('格式正确。').addClass('success').removeClass('error');
         }
@@ -142,4 +149,3 @@ jQuery(document).ready(function($) {
         }
     });
 });
-

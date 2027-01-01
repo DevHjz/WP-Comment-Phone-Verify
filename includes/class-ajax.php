@@ -5,7 +5,6 @@ if (!defined('ABSPATH')) {
 }
 
 class DPV_Ajax {
-    
     public function __construct() {
         add_action('wp_ajax_dpv_send_code', array($this, 'send_verification_code'));
         add_action('wp_ajax_nopriv_dpv_send_code', array($this, 'send_verification_code'));
@@ -13,231 +12,210 @@ class DPV_Ajax {
         add_action('wp_ajax_nopriv_dpv_verify_code', array($this, 'verify_code'));
         add_action('wp_ajax_dpv_get_captcha', array($this, 'get_captcha_image'));
         add_action('wp_ajax_nopriv_dpv_get_captcha', array($this, 'get_captcha_image'));
-        
-        // 定期清理过期数据
         add_action('wp_scheduled_delete', array($this, 'cleanup_expired_data'));
     }
-    
-    // 发送验证码
+
     public function send_verification_code() {
-        // 验证nonce
-        if (!wp_verify_nonce($_POST['nonce'], 'dpv_nonce')) {
-            wp_send_json_error(array('message' => '安全验证失败！'));
-            return;
+        if (!$this->has_valid_nonce()) {
+            wp_send_json_error(array('message' => '安全验证失败，请刷新页面后重试。'));
         }
-        
-        $phone = sanitize_text_field($_POST['phone']);
-        $captcha_code = sanitize_text_field($_POST['captcha_code']);
-        
-        // 验证手机号格式
+
+        $phone = isset($_POST['phone']) ? sanitize_text_field(wp_unslash($_POST['phone'])) : '';
+        $captcha_code = isset($_POST['captcha_code']) ? sanitize_text_field(wp_unslash($_POST['captcha_code'])) : '';
+
         if (!$this->validate_phone($phone)) {
             wp_send_json_error(array('message' => '手机号格式不正确！'));
-            return;
         }
-        
-        // 验证图片验证码
+
         $captcha = new DPV_Captcha();
         if (!$captcha->verify_captcha($captcha_code)) {
             wp_send_json_error(array('message' => '图片验证码错误或已过期！'));
-            return;
         }
-        
-        // 检查黑名单
+
         if ($this->is_blacklisted_phone($phone)) {
             wp_send_json_error(array('message' => '禁止该号段绑定！'));
-            return;
         }
-        
-        // 检查发送频率限制
-        $ip_limit = get_option('dpv_ip_limit_minutes', 2);
+
+        $ip_limit = max(1, (int) get_option('dpv_ip_limit_minutes', 2));
         if (DPV_Database::check_ip_limit($ip_limit)) {
             wp_send_json_error(array('message' => "发送短信频率过快，请{$ip_limit}分钟后再试。"));
-            return;
         }
-        
-        $phone_limit = get_option('dpv_phone_limit_minutes', 2);
+
+        $phone_limit = max(1, (int) get_option('dpv_phone_limit_minutes', 2));
         if (DPV_Database::check_phone_limit($phone, $phone_limit)) {
             wp_send_json_error(array('message' => "发送短信频率过快，请{$phone_limit}分钟后再试。"));
-            return;
         }
-        
-        $daily_limit = get_option('dpv_daily_limit', 5);
+
+        $daily_limit = max(1, (int) get_option('dpv_daily_limit', 5));
         if (DPV_Database::check_daily_limit($phone, $daily_limit)) {
             wp_send_json_error(array('message' => '今日发送次数已达上限！'));
-            return;
         }
-        
-        // 生成验证码
-        $code = sprintf('%06d', mt_rand(100000, 999999));
-        
-        // 保存验证码到数据库
-        if (!DPV_Database::save_verification_code($phone, $code)) {
-            wp_send_json_error(array('message' => '验证码保存失败！'));
-            return;
+
+        $provider = get_option('dpv_sms_provider', 'spug') === 'aliyun' ? 'aliyun' : 'spug';
+        $generator = ($provider === 'aliyun' && get_option('dpv_code_generator', 'plugin') === 'aliyun')
+            ? 'aliyun'
+            : 'plugin';
+
+        try {
+            $code = $generator === 'plugin' ? sprintf('%06d', random_int(100000, 999999)) : '';
+        } catch (\Throwable $error) {
+            wp_send_json_error(array('message' => '验证码生成失败，请稍后重试。'));
         }
-        
-        // 发送短信
-        $sms_result = $this->send_sms($phone, $code);
-        
-        if ($sms_result['success']) {
-            // 记录发送日志
-            DPV_Database::log_send_attempt($phone);
-            wp_send_json_success(array('message' => '验证码发送成功！'));
-        } else {
-            wp_send_json_error(array('message' => $sms_result['message']));
+
+        $valid_seconds = $provider === 'aliyun'
+            ? max(60, min(1800, (int) get_option('dpv_aliyun_valid_minutes', 5) * 60))
+            : 300;
+
+        $verification_id = DPV_Database::save_verification_code($phone, $code, $generator, $valid_seconds);
+        if (!$verification_id) {
+            wp_send_json_error(array('message' => '验证码保存失败，请稍后重试。'));
         }
+
+        // 先写入发送日志；日志写入失败时不调用计费短信接口，避免绕过发送限制。
+        if (!DPV_Database::log_send_attempt($phone)) {
+            DPV_Database::delete_pending_verification($phone, (int) $verification_id);
+            wp_send_json_error(array('message' => '发送记录暂时不可用，请稍后重试。'));
+        }
+
+        $sms_result = $provider === 'aliyun'
+            ? DPV_Aliyun_PNVS::send_code($phone, $code, $generator)
+            : $this->send_spug_sms($phone, $code);
+
+        if (is_wp_error($sms_result)) {
+            DPV_Database::delete_pending_verification($phone, (int) $verification_id);
+            wp_send_json_error(array('message' => $sms_result->get_error_message()));
+        }
+
+        wp_send_json_success(array('message' => '验证码发送成功！'));
     }
-    
-    // 验证验证码
+
     public function verify_code() {
-        // 验证nonce
-        if (!wp_verify_nonce($_POST['nonce'], 'dpv_nonce')) {
-            wp_send_json_error(array('message' => '安全验证失败！'));
-            return;
+        if (!$this->has_valid_nonce()) {
+            wp_send_json_error(array('message' => '安全验证失败，请刷新页面后重试。'));
         }
-        
-        $phone = sanitize_text_field($_POST['phone']);
-        $code = sanitize_text_field($_POST['code']);
-        
-        // 验证手机号格式
+
+        $phone = isset($_POST['phone']) ? sanitize_text_field(wp_unslash($_POST['phone'])) : '';
+        $code = isset($_POST['code']) ? sanitize_text_field(wp_unslash($_POST['code'])) : '';
+
         if (!$this->validate_phone($phone)) {
             wp_send_json_error(array('message' => '手机号格式不正确！'));
-            return;
         }
-        
-        // 验证验证码格式
         if (!preg_match('/^\d{6}$/', $code)) {
             wp_send_json_error(array('message' => '验证码格式不正确！'));
-            return;
         }
-        
-        // 验证验证码
-        if (DPV_Database::verify_code($phone, $code)) {
-            // 设置验证状态 - 直接调用静态方法，不依赖类实例
-            $this->set_phone_verified($phone);
-            wp_send_json_success(array('message' => '验证成功！'));
-        } else {
+
+        $record = DPV_Database::get_pending_verification($phone);
+        if (!$record || !isset($record->code_mode)) {
             wp_send_json_error(array('message' => '验证码错误或已过期！'));
         }
-    }
-    
-    // 设置手机验证状态（从DPV_Frontend移过来避免依赖问题）
-    private function set_phone_verified($phone) {
-        if (session_status() == PHP_SESSION_NONE) {
-            session_start();
+
+        $current_user_id = is_user_logged_in() ? get_current_user_id() : 0;
+        $record_user_id = isset($record->user_id) ? (int) $record->user_id : 0;
+        if ($record_user_id !== $current_user_id) {
+            wp_send_json_error(array('message' => '登录状态已变化，请重新获取验证码。'));
         }
-        
-        $_SESSION['dpv_phone_verified'] = true;
-        $_SESSION['dpv_verified_phone'] = $phone;
-        
-        // 设置cookie作为备用（24小时有效）
-        setcookie('dpv_phone_verified', '1', time() + 86400, '/');
+
+        if ($record->code_mode === 'aliyun') {
+            if ((int) $record->attempts >= 5 || !DPV_Database::reserve_aliyun_verification_attempt((int) $record->id)) {
+                wp_send_json_error(array('message' => '验证码尝试次数已达上限，请重新获取验证码。'));
+            }
+
+            $verified = DPV_Aliyun_PNVS::verify_code($phone, $code);
+            if (is_wp_error($verified)) {
+                wp_send_json_error(array('message' => $verified->get_error_message()));
+            }
+            if (!$verified || !DPV_Database::mark_verification_completed((int) $record->id)) {
+                wp_send_json_error(array('message' => '验证码错误或已过期！'));
+            }
+        } elseif ($record->code_mode === 'plugin') {
+            if (!DPV_Database::verify_code($phone, $code)) {
+                wp_send_json_error(array('message' => '验证码错误或已过期！'));
+            }
+        } else {
+            wp_send_json_error(array('message' => '验证码请求无效，请重新获取验证码。'));
+        }
+
+        DPV_Frontend::set_phone_verified($phone);
+        wp_send_json_success(array('message' => '验证成功！'));
     }
-    
-    // 验证手机号格式
+
+    private function has_valid_nonce() {
+        $nonce = isset($_POST['nonce']) ? sanitize_text_field(wp_unslash($_POST['nonce'])) : '';
+        return $nonce !== '' && wp_verify_nonce($nonce, 'dpv_nonce');
+    }
+
     private function validate_phone($phone) {
-        return preg_match('/^1[3-9]\d{9}$/', $phone);
+        return preg_match('/^1[3-9]\d{9}$/', $phone) === 1;
     }
-    
-    // 检查是否为黑名单号段
+
     private function is_blacklisted_phone($phone) {
-        $blacklist = get_option('dpv_blacklist_prefixes', '');
-        if (empty($blacklist)) {
+        $blacklist = (string) get_option('dpv_blacklist_prefixes', '');
+        if ($blacklist === '') {
             return false;
         }
-        
-        if (is_string($blacklist)) {
-            $blacklist = array_filter(array_map('trim', explode(',', $blacklist)));
-        }
-        
-        $prefix = substr($phone, 0, 3);
-        return in_array($prefix, $blacklist);
+        $prefixes = array_filter(array_map('trim', explode(',', $blacklist)));
+        return in_array(substr($phone, 0, 3), $prefixes, true);
     }
-    
-    // 发送短信
-    private function send_sms($phone, $code) {
-        // 获取模板ID
-        $template_id = get_option('dpv_template_id', '');
-        
-        // 如果为空，尝试旧的选项名称（向后兼容）
-        if (empty($template_id)) {
-            $template_id = get_option('dpv_sms_template_id', '');
+
+    private function send_spug_sms($phone, $code) {
+        $template_id = trim((string) get_option('dpv_template_id', ''));
+        if ($template_id === '') {
+            // 向后兼容旧版设置名称。
+            $template_id = trim((string) get_option('dpv_sms_template_id', ''));
         }
-        
-        if (empty($template_id)) {
-            return array(
-                'success' => false,
-                'message' => '短信模板未配置，请联系管理员在后台设置中配置！'
-            );
+        if ($template_id === '' || !preg_match('/^[A-Za-z0-9_-]{1,128}$/', $template_id)) {
+            return new WP_Error('dpv_spug_template_missing', 'Spug 短信模板未配置或格式不正确，请联系管理员。');
         }
-        
-        $url = 'https://push.spug.cc/send/' . trim($template_id);
-        $body = array(
-            'action' => '评论',
-            'code' => $code,
-            'targets' => $phone
+
+        $body = wp_json_encode(
+            array(
+                'action' => '评论',
+                'code' => $code,
+                'targets' => $phone,
+            ),
+            JSON_UNESCAPED_UNICODE
         );
-        
-        $response = wp_remote_post($url, array(
-            'headers' => array('Content-Type' => 'application/json'),
-            'body' => json_encode($body),
+        if (!is_string($body)) {
+            return new WP_Error('dpv_spug_encode_failed', '短信请求生成失败，请稍后重试。');
+        }
+
+        $response = wp_remote_post('https://push.spug.cc/send/' . rawurlencode($template_id), array(
+            'headers' => array('Content-Type' => 'application/json; charset=utf-8'),
+            'body' => $body,
             'timeout' => 30,
-            'sslverify' => false
+            'sslverify' => true,
         ));
-        
+
         if (is_wp_error($response)) {
-            return array(
-                'success' => false,
-                'message' => '网络请求失败：' . $response->get_error_message()
-            );
+            return new WP_Error('dpv_spug_network_error', 'Spug 短信服务暂时不可用，请稍后重试。');
         }
-        
-        $status_code = wp_remote_retrieve_response_code($response);
-        $response_body = wp_remote_retrieve_body($response);
-        
-        if ($status_code !== 200) {
-            return array(
-                'success' => false,
-                'message' => '短信服务异常，状态码：' . $status_code
-            );
+
+        $status_code = (int) wp_remote_retrieve_response_code($response);
+        $response_body = json_decode(wp_remote_retrieve_body($response), true);
+        if ($status_code !== 200 || !is_array($response_body) || !isset($response_body['code'])) {
+            return new WP_Error('dpv_spug_response_error', 'Spug 短信服务返回异常，请稍后重试。');
         }
-        
-        $data = json_decode($response_body, true);
-        
-        if (!$data) {
-            return array(
-                'success' => false,
-                'message' => '响应数据解析失败！'
-            );
+
+        if ((string) $response_body['code'] === '200') {
+            return true;
         }
-        
-        if ($data['code'] == 200) {
-            return array(
-                'success' => true,
-                'message' => '发送成功！'
-            );
-        } elseif ($data['code'] == 204) {
-            return array(
-                'success' => false,
-                'message' => '操作频繁，请2分钟后再试！'
-            );
-        } else {
-            return array(
-                'success' => false,
-                'message' => isset($data['msg']) ? $data['msg'] . '（错误码：' . $data['code'] . '）' : '发送失败，错误码：' . $data['code']
-            );
+        if ((string) $response_body['code'] === '204') {
+            return new WP_Error('dpv_spug_rate_limit', 'Spug 短信服务操作频繁，请稍后重试。');
         }
+
+        $message = isset($response_body['msg']) ? sanitize_text_field((string) $response_body['msg']) : '';
+        return new WP_Error(
+            'dpv_spug_send_failed',
+            $message !== '' ? 'Spug 发送失败：' . $message : 'Spug 短信发送失败，请稍后重试。'
+        );
     }
-    
-    // 清理过期数据
+
     public function cleanup_expired_data() {
         DPV_Database::cleanup_expired_data();
     }
-    
-    // 获取验证码图片
+
     public function get_captcha_image() {
         $captcha = new DPV_Captcha();
         $captcha->generate_captcha();
     }
 }
-

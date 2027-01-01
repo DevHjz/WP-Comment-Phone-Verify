@@ -2,8 +2,8 @@
 /**
  * Plugin Name: 评论手机验证插件
  * Plugin URI: https://github.com/DevHjz/WP-Comment-Phone-Verify
- * Description: 为个人网站开发者的评论区添加SPUG推送的短信手机验证功能，旨在免去用户登录注册的情况下发布评论时符合网安的要求，兼容DUX主题。
- * Version: 1.6.0
+ * Description: 为评论区提供手机号验证，可通过 Spug 推送或阿里云 PNVS 发送短信验证码，兼容 DUX 主题。
+ * Version: 1.7.0-rc.1
  * Author: DevHjz
  * Author URI: https://www.DevHjz.com
  * License: Apache License 2.0
@@ -22,13 +22,14 @@ if (!defined('ABSPATH')) {
 // 定义插件常量
 define('DPV_PLUGIN_URL', plugin_dir_url(__FILE__));
 define('DPV_PLUGIN_PATH', plugin_dir_path(__FILE__));
-define('DPV_VERSION', '1.6.0');
+define('DPV_VERSION', '1.7.0-rc.1');
 
 // 主插件类
 class DuxPhoneVerification {
     
     public function __construct() {
-        add_action('plugins_loaded', array($this, 'init'));
+        add_action('plugins_loaded', array($this, 'maybe_upgrade_database'), 1);
+        add_action('plugins_loaded', array($this, 'init'), 10);
         register_activation_hook(__FILE__, array($this, 'activate'));
         register_deactivation_hook(__FILE__, array($this, 'deactivate'));
         
@@ -49,7 +50,12 @@ class DuxPhoneVerification {
     
     private function load_classes() {
         // 按依赖顺序加载类文件
+        $autoload_file = DPV_PLUGIN_PATH . 'vendor/autoload.php';
+        if (file_exists($autoload_file)) {
+            require_once $autoload_file;
+        }
         require_once DPV_PLUGIN_PATH . 'includes/class-database.php';
+        require_once DPV_PLUGIN_PATH . 'includes/class-aliyun-pnvs.php';
         require_once DPV_PLUGIN_PATH . 'includes/class-captcha.php';
         require_once DPV_PLUGIN_PATH . 'includes/class-frontend.php';
         require_once DPV_PLUGIN_PATH . 'includes/class-ajax.php';
@@ -79,12 +85,21 @@ class DuxPhoneVerification {
         $this->set_default_options();
         
         // 设置数据库版本号
-        update_option('dpv_db_version', '1.6.0');
+        update_option('dpv_db_version', '1.7.0');
     }
     
     public function deactivate() {
         // 清理临时数据
         $this->cleanup_temp_data();
+    }
+
+    // 在前台或后台请求初始化插件前完成版本迁移，避免依赖管理员先访问后台。
+    public function maybe_upgrade_database() {
+        $current_version = get_option('dpv_db_version', '0');
+        if (version_compare($current_version, '1.7.0', '<')) {
+            $this->create_tables();
+            update_option('dpv_db_version', '1.7.0');
+        }
     }
     
     // 检查数据库表是否存在，不存在则创建
@@ -92,9 +107,9 @@ class DuxPhoneVerification {
         $current_version = get_option('dpv_db_version', '0');
         
         // 如果版本不匹配或表不存在，重新创建表
-        if (version_compare($current_version, '1.6.0', '<') || !$this->tables_exist()) {
+        if (version_compare($current_version, '1.7.0', '<') || !$this->tables_exist()) {
             $this->create_tables();
-            update_option('dpv_db_version', '1.6.0');
+            update_option('dpv_db_version', '1.7.0');
         }
     }
     
@@ -129,8 +144,10 @@ class DuxPhoneVerification {
         $sql = "CREATE TABLE $table_name (
             id mediumint(9) NOT NULL AUTO_INCREMENT,
             phone varchar(20) NOT NULL,
-            code varchar(10) NOT NULL,
+            code varchar(64) NOT NULL,
             user_id bigint(20) DEFAULT NULL,
+            code_mode varchar(16) NOT NULL DEFAULT 'plugin',
+            attempts tinyint(1) unsigned NOT NULL DEFAULT 0,
             ip_address varchar(45) NOT NULL,
             created_at datetime DEFAULT CURRENT_TIMESTAMP,
             expires_at datetime NOT NULL,
@@ -224,6 +241,15 @@ class DuxPhoneVerification {
     private function set_default_options() {
         // 设置默认配置
         add_option('dpv_template_id', '');
+        add_option('dpv_sms_provider', 'spug');
+        add_option('dpv_code_generator', 'plugin');
+        add_option('dpv_aliyun_access_key_id', '');
+        add_option('dpv_aliyun_access_key_secret', '');
+        add_option('dpv_aliyun_sign_name', '');
+        add_option('dpv_aliyun_scheme_name', '');
+        add_option('dpv_aliyun_template_code', '100001');
+        add_option('dpv_aliyun_valid_minutes', 5);
+        add_option('dpv_aliyun_interval_seconds', 60);
         add_option('dpv_blacklist_prefixes', '170,171,162,165,167'); // 默认虚拟号段
         add_option('dpv_daily_limit', 5);
         add_option('dpv_ip_limit_minutes', 2);
@@ -245,4 +271,3 @@ class DuxPhoneVerification {
 
 // 启动插件
 new DuxPhoneVerification();
-

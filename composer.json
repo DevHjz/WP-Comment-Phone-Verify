@@ -1,0 +1,13 @@
+{
+    "name": "devhjz/wp-comment-phone-verify",
+    "description": "WordPress comment phone verification plugin with Spug and Alibaba Cloud PNVS support.",
+    "type": "wordpress-plugin",
+    "license": "Apache-2.0",
+    "require": {
+        "alibabacloud/dypnsapi-20170525": "^3.0"
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "sort-packages": true
+    }
+}
